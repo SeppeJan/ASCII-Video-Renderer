@@ -1,0 +1,35 @@
+
+# Rust build files
+/target/
+
+# Video and audio files
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.mp3
+*.wav
+*.flac
+
+# IDEs and editors
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary files
+*.tmp
+*.log
+
+# Environment variables / secrets
+.env
+.env.*
+
+# Backup files
+*.bak
+*.old
+*~
