@@ -1,7 +1,3 @@
-///How to use:
-
-
-
 use std::io::Read;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
