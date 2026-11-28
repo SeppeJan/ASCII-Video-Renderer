@@ -21,8 +21,8 @@ A real-time ASCII video renderer written in Rust. Converts video frames into ful
 1. Clone the repository:
 
    ```bash
-   git clone https://github.com/YOUR_USERNAME/YOUR_REPOSITORY.git
-   cd YOUR_REPOSITORY
+   git clone https://github.com/SeppeJan/ASCII-Video-Renderer.git
+    cd ASCII-Video-Renderer
    ```
 
 2. Place your video and audio files in the project directory.
