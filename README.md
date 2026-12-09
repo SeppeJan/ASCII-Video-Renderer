@@ -6,9 +6,9 @@ A real-time ASCII video renderer written in Rust. Converts video frames into ful
 
 - Real-time video-to-ASCII rendering
 - Full RGB color output
-- Customizable resolution and character density
+- Live controls for detail, brightness, contrast, and font size
 - Synchronized audio playback
-- Adjustable font and character set
+- MP4 export with source audio when available
 
 ## Requirements
 
@@ -41,7 +41,12 @@ A real-time ASCII video renderer written in Rust. Converts video frames into ful
    cargo run --release
    ```
 
-Press `ESC` to close the renderer.
+Use the controls at the bottom of the window while the video is playing:
+
+- **Pause / Resume** (or press `Space`) to pause or continue playback.
+- Adjust the **Detail**, **Brightness**, **Contrast**, and **Font size** sliders live.
+- Press **Download MP4** to export the full video with the current settings. The file is saved beside the source as `ascii-<source-name>.mp4` (for example, `ascii-video.mp4`).
+- Press `ESC` to close the renderer.
 
 ## Configuration
 
