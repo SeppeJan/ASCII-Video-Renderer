@@ -9,18 +9,30 @@ use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use rodio::buffer::SamplesBuffer;
 use rodio::{OutputStream, OutputStreamHandle, Sink};
 
-const VIDEO_PATH: &str = "badapplevideo.mp4";
-const AUDIO_PATH: &str = "badAppleaudio.mp4";
-const FONT_PATH: &str = "C:/Windows/Fonts/consola.ttf";
+const VIDEO_PATH: &str = "larping.mp4";
+const AUDIO_PATH: &str = "audio.mp4";
+const FONT_PATHS: [&str; 3] = [
+    "C:/Windows/Fonts/consola.ttf",
+    "C:/Windows/Fonts/lucon.ttf",
+    "C:/Windows/Fonts/cour.ttf",
+];
 
 const COLS: usize = 180;
+/// Preview cell size in pixels. The aspect ratio (6:10) matches a monospace font.
 const CELL_W: usize = 6;
 const CELL_H: usize = 10;
+/// Font size (in preview pixels) at the default setting.
 const FONT_SIZE: f32 = 10.0;
 const COLOR_BOOST: f32 = 1.2;
 const CHARS: &str = " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
 const AUDIO_RATE: u32 = 44100;
 const CONTROL_HEIGHT: usize = 112;
+
+/// The exported video is rendered with cells this many times bigger than the
+/// preview, so letters stay sharp when you zoom in. 2 = 1080p-ish, 3 = very sharp.
+/// Must be a whole number (keeps the output size even, which H.264 needs).
+const EXPORT_SCALE: usize = 2;
+const EXPORT_CRF: &str = "14";
 
 fn audio_source_path(video_path: &'static str, audio_path: &'static str) -> &'static str {
     if audio_path.is_empty() {
@@ -122,22 +134,49 @@ fn start_audio(handle: &OutputStreamHandle, samples: &[i16]) -> Option<Sink> {
     Some(sink)
 }
 
-fn build_atlas(font: &fontdue::Font, font_size: f32) -> Vec<Vec<u8>> {
-    let ascent = font.horizontal_line_metrics(font_size).unwrap().ascent;
-    let baseline = ((CELL_H as f32 + ascent) / 2.0 - 1.0).round() as i32;
+fn load_font() -> fontdue::Font {
+    for path in FONT_PATHS {
+        if let Ok(data) = std::fs::read(path) {
+            if let Ok(font) = fontdue::Font::from_bytes(data, fontdue::FontSettings::default()) {
+                return font;
+            }
+        }
+    }
+    panic!("could not read any monospace font from {FONT_PATHS:?}");
+}
+
+fn rows_for(cols: usize, vid_w: usize, vid_h: usize) -> usize {
+    ((cols as f64) * (vid_h as f64 / vid_w as f64) * (CELL_W as f64 / CELL_H as f64))
+        .round()
+        .max(1.0) as usize
+}
+
+struct Atlas {
+    cell_w: usize,
+    cell_h: usize,
+    masks: Vec<Vec<u8>>,
+}
+
+/// Rasterizes every character straight at the size it will be drawn at, so no
+/// stretching (= blur) is needed later. Glyphs are centred inside the cell.
+fn build_atlas(font: &fontdue::Font, cell_w: usize, cell_h: usize, font_px: f32) -> Atlas {
+    let metrics = font.horizontal_line_metrics(font_px).unwrap();
+    let text_height = metrics.ascent - metrics.descent;
+    let baseline = ((cell_h as f32 - text_height) / 2.0 + metrics.ascent).round() as i32;
 
     let mut glyphs: Vec<(f32, Vec<u8>)> = CHARS
         .chars()
         .map(|ch| {
-            let (metrics, bitmap) = font.rasterize(ch, font_size);
-            let mut mask = vec![0u8; CELL_W * CELL_H];
-            let top = baseline - metrics.height as i32 - metrics.ymin;
-            for gy in 0..metrics.height {
-                for gx in 0..metrics.width {
-                    let x = metrics.xmin + gx as i32;
+            let (m, bitmap) = font.rasterize(ch, font_px);
+            let mut mask = vec![0u8; cell_w * cell_h];
+            let offset_x = ((cell_w as f32 - m.advance_width) / 2.0).round() as i32;
+            let top = baseline - m.height as i32 - m.ymin;
+            for gy in 0..m.height {
+                for gx in 0..m.width {
+                    let x = offset_x + m.xmin + gx as i32;
                     let y = top + gy as i32;
-                    if x >= 0 && (x as usize) < CELL_W && y >= 0 && (y as usize) < CELL_H {
-                        mask[y as usize * CELL_W + x as usize] = bitmap[gy * metrics.width + gx];
+                    if x >= 0 && (x as usize) < cell_w && y >= 0 && (y as usize) < cell_h {
+                        mask[y as usize * cell_w + x as usize] = bitmap[gy * m.width + gx];
                     }
                 }
             }
@@ -147,80 +186,121 @@ fn build_atlas(font: &fontdue::Font, font_size: f32) -> Vec<Vec<u8>> {
         .collect();
 
     glyphs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-    glyphs.into_iter().map(|(_, mask)| mask).collect()
+    Atlas {
+        cell_w,
+        cell_h,
+        masks: glyphs.into_iter().map(|(_, mask)| mask).collect(),
+    }
 }
 
-fn render_frame(
-    frame_bytes: &[u8],
+
+fn sample_cell(
+    frame: &[u8],
     base_cols: usize,
     base_rows: usize,
     cols: usize,
     rows: usize,
-    atlas: &[Vec<u8>],
-    brightness: f32,
-    contrast: f32,
+    cx: usize,
+    cy: usize,
+) -> (f32, f32, f32) {
+    let x0 = cx * base_cols / cols;
+    let x1 = ((cx + 1) * base_cols / cols).clamp(x0 + 1, base_cols);
+    let y0 = cy * base_rows / rows;
+    let y1 = ((cy + 1) * base_rows / rows).clamp(y0 + 1, base_rows);
+
+    let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y * base_cols + x) * 3;
+            r += frame[i] as u32;
+            g += frame[i + 1] as u32;
+            b += frame[i + 2] as u32;
+        }
+    }
+    let n = ((x1 - x0) * (y1 - y0)) as f32;
+    (r as f32 / n, g as f32 / n, b as f32 / n)
+}
+
+/// Draws one frame of ASCII art into `out`
+#[allow(clippy::too_many_arguments)]
+fn render_frame(
+    out: &mut [u32],
     width: usize,
     height: usize,
-) -> Vec<u8> {
-    let mut pixels = vec![0u8; width * height * 3];
-    let glyph_count = atlas.len();
+    frame: &[u8],
+    base_cols: usize,
+    base_rows: usize,
+    cols: usize,
+    rows: usize,
+    atlas: &Atlas,
+    brightness: f32,
+    contrast: f32,
+) {
+    let glyph_count = atlas.masks.len();
+    let (cw, ch) = (atlas.cell_w, atlas.cell_h);
+
+    // Pixel -> glyph-bitmap lookup tables 
+    let mut xmap = vec![0usize; width];
+    for cx in 0..cols {
+        let (left, right) = (cx * width / cols, (cx + 1) * width / cols);
+        for px in left..right {
+            xmap[px] = ((px - left) * cw / (right - left)).min(cw - 1);
+        }
+    }
+    let mut ymap = vec![0usize; height];
+    for cy in 0..rows {
+        let (top, bottom) = (cy * height / rows, (cy + 1) * height / rows);
+        for py in top..bottom {
+            ymap[py] = ((py - top) * ch / (bottom - top)).min(ch - 1);
+        }
+    }
 
     for cy in 0..rows {
+        let top = cy * height / rows;
+        let bottom = (cy + 1) * height / rows;
         for cx in 0..cols {
-            let source_x = ((cx as f32 + 0.5) * base_cols as f32 / cols as f32) as usize;
-            let source_y = ((cy as f32 + 0.5) * base_rows as f32 / rows as f32) as usize;
-            let source_index =
-                ((source_y.min(base_rows - 1) * base_cols + source_x.min(base_cols - 1)) * 3)
-                    .min(frame_bytes.len().saturating_sub(3));
-            let (r, g, b) = (
-                frame_bytes[source_index] as f32,
-                frame_bytes[source_index + 1] as f32,
-                frame_bytes[source_index + 2] as f32,
-            );
-            let gray = 0.299 * r + 0.587 * g + 0.114 * b;
-            let contrasted = ((gray - 127.5) * contrast + 127.5).clamp(0.0, 255.0);
-            let glyph_index = ((contrasted * (glyph_count - 1) as f32) / 255.0) as usize;
-            let mask = &atlas[glyph_index.min(glyph_count - 1)];
-            let color = [
-                (r * brightness).clamp(0.0, 255.0) as u8,
-                (g * brightness).clamp(0.0, 255.0) as u8,
-                (b * brightness).clamp(0.0, 255.0) as u8,
-            ];
-
             let left = cx * width / cols;
             let right = (cx + 1) * width / cols;
-            let top = cy * height / rows;
-            let bottom = (cy + 1) * height / rows;
+
+            let (r, g, b) = sample_cell(frame, base_cols, base_rows, cols, rows, cx, cy);
+            let gray = 0.299 * r + 0.587 * g + 0.114 * b;
+            let contrasted = ((gray - 127.5) * contrast + 127.5).clamp(0.0, 255.0);
+            let glyph_index = ((contrasted * (glyph_count - 1) as f32) / 255.0).round() as usize;
+            let mask = &atlas.masks[glyph_index.min(glyph_count - 1)];
+
+            let cr = (r * brightness).clamp(0.0, 255.0) as u32;
+            let cg = (g * brightness).clamp(0.0, 255.0) as u32;
+            let cb = (b * brightness).clamp(0.0, 255.0) as u32;
+
             for py in top..bottom {
+                let mask_row = &mask[ymap[py] * cw..(ymap[py] + 1) * cw];
+                let out_row = &mut out[py * width..(py + 1) * width];
                 for px in left..right {
-                    let mask_x = (px - left) * CELL_W / (right - left);
-                    let mask_y = (py - top) * CELL_H / (bottom - top);
-                    let coverage = mask[mask_y * CELL_W + mask_x] as u32;
-                    let pixel_index = (py * width + px) * 3;
-                    for channel in 0..3 {
-                        pixels[pixel_index + channel] =
-                            (color[channel] as u32 * coverage / 255) as u8;
-                    }
+                    let cov = mask_row[xmap[px]] as u32;
+                    out_row[px] = ((cr * cov / 255) << 16) | ((cg * cov / 255) << 8) | (cb * cov / 255);
                 }
             }
         }
     }
-    pixels
 }
+
 
 fn export_video(
     output_path: PathBuf,
-    base_cols: usize,
-    base_rows: usize,
     cols: usize,
     rows: usize,
     fps: f64,
-    atlas: Vec<Vec<u8>>,
+    font: fontdue::Font,
+    font_size: f32,
     brightness: f32,
     contrast: f32,
 ) -> Result<PathBuf, String> {
-    let width = base_cols * CELL_W;
-    let height = base_rows * CELL_H;
+    let cell_w = CELL_W * EXPORT_SCALE;
+    let cell_h = CELL_H * EXPORT_SCALE;
+    let width = cols * cell_w;
+    let height = rows * cell_h;
+    let atlas = build_atlas(&font, cell_w, cell_h, font_size * EXPORT_SCALE as f32);
+
     let mut encoder = Command::new("ffmpeg")
         .args([
             "-y",
@@ -244,10 +324,21 @@ fn export_video(
             "1:a:0?",
             "-c:v",
             "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            EXPORT_CRF,
+            "-tune",
+            "animation",
             "-pix_fmt",
             "yuv420p",
             "-c:a",
             "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
         ])
         .arg(&output_path)
         .stdin(Stdio::piped())
@@ -260,17 +351,24 @@ fn export_video(
         .stdin
         .take()
         .ok_or_else(|| "Could not open FFmpeg input".to_string())?;
-    let (mut decoder, mut decoder_stdout) = spawn_ffmpeg(base_cols, base_rows);
-    let mut frame = vec![0u8; base_cols * base_rows * 3];
+    let (mut decoder, mut decoder_stdout) = spawn_ffmpeg(cols, rows);
+    let mut frame = vec![0u8; cols * rows * 3];
+    let mut canvas = vec![0u32; width * height];
+    let mut rgb = vec![0u8; width * height * 3];
 
     loop {
         match decoder_stdout.read_exact(&mut frame) {
             Ok(()) => {
-                let pixels = render_frame(
-                    &frame, base_cols, base_rows, cols, rows, &atlas, brightness, contrast, width,
-                    height,
+                render_frame(
+                    &mut canvas, width, height, &frame, cols, rows, cols, rows, &atlas,
+                    brightness, contrast,
                 );
-                if let Err(error) = encoder_stdin.write_all(&pixels) {
+                for (pixel, out) in canvas.iter().zip(rgb.chunks_exact_mut(3)) {
+                    out[0] = (pixel >> 16) as u8;
+                    out[1] = (pixel >> 8) as u8;
+                    out[2] = *pixel as u8;
+                }
+                if let Err(error) = encoder_stdin.write_all(&rgb) {
                     let _ = decoder.kill();
                     let _ = decoder.wait();
                     let _ = encoder.kill();
@@ -340,6 +438,16 @@ fn fill_rect(
     }
 }
 
+/// Mixes `fg` over `bg` by `alpha` 
+fn blend(bg: u32, fg: u32, alpha: u32) -> u32 {
+    let mix = |shift: u32| {
+        let b = (bg >> shift) & 0xff;
+        let f = (fg >> shift) & 0xff;
+        (b * (255 - alpha) + f * alpha) / 255
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
 fn draw_text(
     buffer: &mut [u32],
     width: usize,
@@ -356,15 +464,17 @@ fn draw_text(
         let top = y as i32 + size as i32 - metrics.ymin - metrics.height as i32;
         for gy in 0..metrics.height {
             for gx in 0..metrics.width {
-                if bitmap[gy * metrics.width + gx] < 64 {
+                let coverage = bitmap[gy * metrics.width + gx] as u32;
+                if coverage == 0 {
                     continue;
                 }
                 let px = cursor_x + metrics.xmin + gx as i32;
                 let py = top + gy as i32;
-                if px >= 0 && py >= 0 {
+                if px >= 0 && py >= 0 && px < width as i32 {
                     let index = py as usize * width + px as usize;
-                    if px < width as i32 && index < buffer.len() {
-                        buffer[index] = color;
+                    if index < buffer.len() {
+                        // Anti-aliased blend instead of hard on/off pixels.
+                        buffer[index] = blend(buffer[index], color, coverage);
                     }
                 }
             }
@@ -404,24 +514,8 @@ fn draw_controls(
         0xffffff,
     );
     fill_rect(buffer, width, 140, panel_y + 10, 120, 32, 0x276749);
-    draw_text(
-        buffer,
-        width,
-        font,
-        "Download MP4",
-        151,
-        panel_y + 18,
-        0xffffff,
-    );
-    draw_text(
-        buffer,
-        width,
-        font,
-        export_status,
-        278,
-        panel_y + 18,
-        0xd1d5db,
-    );
+    draw_text(buffer, width, font, "Download MP4", 151, panel_y + 18, 0xffffff);
+    draw_text(buffer, width, font, export_status, 278, panel_y + 18, 0xd1d5db);
 
     let labels = [
         format!("Detail: {cols} cols"),
@@ -439,15 +533,7 @@ fn draw_controls(
     for index in 0..4 {
         let x = 16 + index * section_width;
         let slider_width = section_width.saturating_sub(40);
-        draw_text(
-            buffer,
-            width,
-            font,
-            &labels[index],
-            x,
-            panel_y + 53,
-            0xe5e7eb,
-        );
+        draw_text(buffer, width, font, &labels[index], x, panel_y + 53, 0xe5e7eb);
         fill_rect(buffer, width, x, panel_y + 81, slider_width, 6, 0x4b5563);
         let knob_x = x + (values[index].clamp(0.0, 1.0) * slider_width as f32) as usize;
         fill_rect(
@@ -462,21 +548,25 @@ fn draw_controls(
     }
 }
 
+/// Whole-pixel cell size for the preview window at a given detail level.
+fn preview_cell(width: usize, video_height: usize, cols: usize, rows: usize) -> (usize, usize) {
+    (width.div_ceil(cols), video_height.div_ceil(rows))
+}
+
 fn main() {
     let (vid_w, vid_h, fps) = probe_video();
-    let max_rows = ((COLS as f64) * (vid_h as f64 / vid_w as f64) * (CELL_W as f64 / CELL_H as f64))
-        .round()
-        .max(1.0) as usize;
+    let max_rows = rows_for(COLS, vid_w, vid_h);
     let width = COLS * CELL_W;
     let video_height = max_rows * CELL_H;
     let height = video_height + CONTROL_HEIGHT;
 
     println!("Video: {vid_w}x{vid_h} @ {fps:.2} FPS, grid {COLS}x{max_rows}");
 
-    let font_data = std::fs::read(FONT_PATH).expect("could not read font file");
-    let font = fontdue::Font::from_bytes(font_data, fontdue::FontSettings::default()).unwrap();
+    let font = load_font();
     let mut font_size = FONT_SIZE;
-    let mut atlas = build_atlas(&font, font_size);
+    let (cell_w, cell_h) = preview_cell(width, video_height, COLS, max_rows);
+    let mut atlas_key = (cell_w, cell_h, font_size as i32);
+    let mut atlas = build_atlas(&font, cell_w, cell_h, font_size * cell_h as f32 / CELL_H as f32);
     let (_stream, handle) = OutputStream::try_default().expect("no audio device");
     let audio = load_audio();
     let mut window = Window::new(
@@ -554,36 +644,30 @@ fn main() {
             && mouse.map_or(false, |(x, y)| {
                 x >= 140.0 && x < 260.0 && y >= panel_y as f32 + 10.0 && y < panel_y as f32 + 42.0
             })
+            && export_receiver.is_none()
         {
-            if export_receiver.is_none() {
-                let (sender, receiver) = mpsc::channel();
-                export_receiver = Some(receiver);
-                export_status = "Exporting...".to_string();
-                let output_path = output_path_for(VIDEO_PATH);
-                let export_atlas = atlas.clone();
-                let export_cols = cols;
-                let export_rows = ((export_cols as f64)
-                    * (vid_h as f64 / vid_w as f64)
-                    * (CELL_W as f64 / CELL_H as f64))
-                    .round()
-                    .max(1.0) as usize;
-                let export_brightness = brightness;
-                let export_contrast = contrast;
-                thread::spawn(move || {
-                    let result = export_video(
-                        output_path,
-                        COLS,
-                        max_rows,
-                        export_cols,
-                        export_rows,
-                        fps,
-                        export_atlas,
-                        export_brightness,
-                        export_contrast,
-                    );
-                    let _ = sender.send(result);
-                });
-            }
+            let (sender, receiver) = mpsc::channel();
+            export_receiver = Some(receiver);
+            export_status = "Exporting...".to_string();
+            let output_path = output_path_for(VIDEO_PATH);
+            let export_font = font.clone();
+            let export_cols = cols;
+            let export_rows = rows_for(export_cols, vid_w, vid_h);
+            let (export_font_size, export_brightness, export_contrast) =
+                (font_size, brightness, contrast);
+            thread::spawn(move || {
+                let result = export_video(
+                    output_path,
+                    export_cols,
+                    export_rows,
+                    fps,
+                    export_font,
+                    export_font_size,
+                    export_brightness,
+                    export_contrast,
+                );
+                let _ = sender.send(result);
+            });
         }
 
         if let Some((mouse_x, mouse_y)) = mouse {
@@ -595,35 +679,18 @@ fn main() {
                 let value = ((mouse_x as usize).saturating_sub(x) as f32 / slider_width as f32)
                     .clamp(0.0, 1.0);
                 match section {
-                    0 => {
-                        cols = (40.0 + value * (COLS as f32 - 40.0)).round() as usize;
-                    }
+                    0 => cols = (40.0 + value * (COLS as f32 - 40.0)).round() as usize,
                     1 => brightness = 0.5 + value * 1.5,
                     2 => contrast = 0.5 + value * 1.5,
-                    _ => {
-                        let new_size = (8.0 + value * 10.0).round();
-                        if new_size != font_size {
-                            font_size = new_size;
-                            atlas = build_atlas(&font, font_size);
-                        }
-                    }
+                    _ => font_size = (8.0 + value * 10.0).round(),
                 }
             }
         }
 
         if paused {
             draw_controls(
-                &mut buffer,
-                width,
-                video_height,
-                &font,
-                cols,
-                COLS,
-                brightness,
-                contrast,
-                font_size,
-                paused,
-                &export_status,
+                &mut buffer, width, video_height, &font, cols, COLS, brightness, contrast,
+                font_size, paused, &export_status,
             );
             window.update_with_buffer(&buffer, width, height).unwrap();
             thread::sleep(Duration::from_millis(10));
@@ -653,10 +720,20 @@ fn main() {
             continue;
         }
 
-        let rows = ((cols as f64) * (vid_h as f64 / vid_w as f64) * (CELL_W as f64 / CELL_H as f64))
-            .round()
-            .max(1.0) as usize;
-        let pixels = render_frame(
+        let rows = rows_for(cols, vid_w, vid_h);
+
+        // Re-rasterize glyphs only when the cell size or font size actually changed.
+        let (cell_w, cell_h) = preview_cell(width, video_height, cols, rows);
+        let key = (cell_w, cell_h, font_size as i32);
+        if key != atlas_key {
+            atlas = build_atlas(&font, cell_w, cell_h, font_size * cell_h as f32 / CELL_H as f32);
+            atlas_key = key;
+        }
+
+        render_frame(
+            &mut buffer[..width * video_height],
+            width,
+            video_height,
             &frame_bytes,
             COLS,
             max_rows,
@@ -665,27 +742,10 @@ fn main() {
             &atlas,
             brightness,
             contrast,
-            width,
-            video_height,
         );
-        for (index, pixel) in buffer[..width * video_height].iter_mut().enumerate() {
-            let offset = index * 3;
-            *pixel = ((pixels[offset] as u32) << 16)
-                | ((pixels[offset + 1] as u32) << 8)
-                | pixels[offset + 2] as u32;
-        }
         draw_controls(
-            &mut buffer,
-            width,
-            video_height,
-            &font,
-            cols,
-            COLS,
-            brightness,
-            contrast,
-            font_size,
-            paused,
-            &export_status,
+            &mut buffer, width, video_height, &font, cols, COLS, brightness, contrast, font_size,
+            paused, &export_status,
         );
         window.update_with_buffer(&buffer, width, height).unwrap();
     }
@@ -696,7 +756,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{audio_source_path, output_path_for};
+    use super::{audio_source_path, blend, output_path_for, preview_cell, sample_cell};
+    use std::path::Path;
 
     #[test]
     fn configured_audio_file_is_selected_when_set() {
@@ -728,5 +789,31 @@ mod tests {
         assert_eq!(path.parent().unwrap(), Path::new(r"videos"));
     }
 
-    use std::path::Path;
+    #[test]
+    fn sample_cell_averages_the_covered_pixels() {
+        // 2x1 source (black, white) squeezed into one cell -> mid grey.
+        let frame = [0u8, 0, 0, 255, 255, 255];
+        let (r, g, b) = sample_cell(&frame, 2, 1, 1, 1, 0, 0);
+        assert_eq!((r, g, b), (127.5, 127.5, 127.5));
+    }
+
+    #[test]
+    fn sample_cell_is_identity_at_full_detail() {
+        let frame = [10u8, 20, 30, 40, 50, 60];
+        assert_eq!(sample_cell(&frame, 2, 1, 2, 1, 1, 0), (40.0, 50.0, 60.0));
+    }
+
+    #[test]
+    fn blend_mixes_by_alpha() {
+        assert_eq!(blend(0x000000, 0xffffff, 255), 0xffffff);
+        assert_eq!(blend(0x102030, 0xffffff, 0), 0x102030);
+    }
+
+    #[test]
+    fn preview_cell_covers_the_whole_window() {
+        let (w, h) = preview_cell(1080, 810, 180, 81);
+        assert_eq!((w, h), (6, 10));
+        let (w, _) = preview_cell(1080, 810, 100, 45);
+        assert!(w * 100 >= 1080);
+    }
 }
